@@ -42,12 +42,40 @@ const Import = (() => {
       }
     }
     result.push(cur.trim());
-    return result;
+    return result.map(stripQuotes);
+  }
+
+  /** Strip matching surrounding single/double quotes (repeatedly, e.g. "'x'"). */
+  function stripQuotes(s) {
+    s = s.trim();
+    while (s.length >= 2 && (s[0] === '"' || s[0] === "'") && s[s.length - 1] === s[0]) {
+      s = s.slice(1, -1).trim();
+    }
+    return s;
+  }
+
+  /**
+   * Split CSV text into logical records. A line ending inside an open double-quoted
+   * field (odd number of '"' so far) continues on the following line(s); embedded
+   * newlines are replaced with a single space.
+   */
+  function splitCSVRecords(text) {
+    const records = [];
+    let buf = null;
+    for (const line of text.split(/\r?\n/)) {
+      buf = buf === null ? line : buf + ' ' + line;
+      if (((buf.match(/"/g) || []).length % 2) === 0) {
+        records.push(buf);
+        buf = null;
+      }
+    }
+    if (buf !== null) records.push(buf);   // unterminated quote at EOF — keep what we have
+    return records;
   }
 
   /** Parse CSV text into array of objects keyed by header row. */
   function parseCSV(text) {
-    const lines = text.split(/\r?\n/).map(l => l.trim()).filter(l => l);
+    const lines = splitCSVRecords(text).map(l => l.trim()).filter(l => l);
     if (lines.length < 2) return [];
     const headers = parseCSVLine(lines[0]);
     return lines.slice(1).map(line => {
@@ -139,7 +167,7 @@ const Import = (() => {
         Reference_ID: get('FITID'),
         Date:         normaliseDate(get('DTPOSTED')),
         Memo:         get('MEMO') || get('NAME') || '',
-        PayeeName:    get('NAME') || '',
+        PayeeName:    get('NAME') || get('MEMO') || '',
         Amount:       amt,
         Type:         amt >= 0 ? 'Credit' : 'Debit',
         Currency:     get('CURRENCY') || curDef
@@ -170,7 +198,7 @@ const Import = (() => {
         Reference_ID: g('FITID'),
         Date:         normaliseDate(g('DTPOSTED')),
         Memo:         g('MEMO') || g('NAME') || '',
-        PayeeName:    g('NAME') || '',
+        PayeeName:    g('NAME') || g('MEMO') || '',
         Amount:       amt,
         Type:         amt >= 0 ? 'Credit' : 'Debit',
         Currency:     g('CURRENCY') || curDef
@@ -245,7 +273,7 @@ const Import = (() => {
       // Skip if already recorded (same Reference_ID + Account_ID already valid in DB)
       if (ignoreKnown && t.Reference_ID) {
         const exists = DB.queryOne(
-          'SELECT 1 FROM Transactions WHERE Reference_ID = ? AND Account_ID = ? AND Valid = 1 LIMIT 1',
+          'SELECT 1 FROM Transactions WHERE Reference_ID = ? AND Account_ID = ? LIMIT 1',
           [t.Reference_ID, accountId]
         );
         if (exists) continue;

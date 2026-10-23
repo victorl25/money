@@ -1,6 +1,6 @@
 /* Main application — init, menu wiring, tab management, file I/O */
 
-const APP_VERSION = '1.0';
+const APP_VERSION = '1.1';
 
 const App = (() => {
   let _activeTabId    = null;

@@ -4,6 +4,9 @@ const TransactionsTab = (() => {
   // Registry of open transaction tabs: id -> { table, accountId, payeeId, catId, selectedRow, formDirty }
   const _instances = {};
 
+  // Max date distance (days) for Merge / Duplicate action suggestions
+  const MATCH_DAYS = 5;
+
   // ── Formatters ──────────────────────────────────────────────────────────────
 
   function currencyFormatter(cell) {
@@ -15,11 +18,10 @@ const TransactionsTab = (() => {
   function actionsFormatter(cell) {
     const d = cell.getRow().getData();
     let html = '';
-    if (!d.Reviewed) html += `<button class="act-btn accept-btn">Accept</button>`;
-    if (d.Linked_Transaction_ID) {
-      html += `<button class="act-btn merge-btn">Merge</button>`;
-      html += `<button class="act-btn unmerge-btn">Unmerge</button>`;
-    }
+    if (!d.Reviewed)   html += `<button class="act-btn accept-btn">Accept</button>`;
+    if (d._canMerge)   html += `<button class="act-btn merge-btn">Merge</button>`;
+    if (d._canDup)     html += `<button class="act-btn dup-btn">Duplicate</button>`;
+    if (d.Linked_Transaction_ID) html += `<button class="act-btn unmerge-btn">Unmerge</button>`;
     return html;
   }
 
@@ -39,9 +41,21 @@ const TransactionsTab = (() => {
              t.Payee_ID,    p.Name  AS Payee_Name,
              t.Category_ID, c.Name  AS Category_Name,
              t.Amount, t.Type, t.Currency, t.Transfer_Account_ID,
-             t.Reviewed, t.Linked_Transaction_ID, t.Valid
+             ta.Name AS Transfer_Account_Name,
+             t.Reviewed, t.Linked_Transaction_ID, t.Valid,
+             EXISTS (SELECT 1 FROM Transactions x
+                     WHERE x.Account_ID = t.Account_ID AND x.Amount = t.Amount
+                       AND x.Transaction_ID <> t.Transaction_ID AND x.Valid = 1
+                       AND x.Linked_Transaction_ID IS NULL AND x.Type = 'Transfer'
+                       AND ABS(julianday(x.Date) - julianday(t.Date)) <= ${MATCH_DAYS}) AS Has_Transfer_Match,
+             EXISTS (SELECT 1 FROM Transactions x
+                     WHERE x.Account_ID = t.Account_ID AND x.Amount = t.Amount
+                       AND x.Transaction_ID <> t.Transaction_ID AND x.Valid = 1
+                       AND x.Linked_Transaction_ID IS NULL AND x.Type <> 'Transfer'
+                       AND ABS(julianday(x.Date) - julianday(t.Date)) <= ${MATCH_DAYS}) AS Has_Dup_Match
       FROM Transactions t
       LEFT JOIN Accounts  a ON t.Account_ID  = a.Account_ID
+      LEFT JOIN Accounts ta ON t.Transfer_Account_ID = ta.Account_ID
       LEFT JOIN Payees    p ON t.Payee_ID    = p.Payee_ID
       LEFT JOIN Categories c ON t.Category_ID = c.Category_ID
       WHERE t.Valid = 1`;
@@ -81,11 +95,27 @@ const TransactionsTab = (() => {
       const debit  = r.Amount < 0 ? Math.abs(r.Amount) : null;
       const credit = r.Amount > 0 ? r.Amount : null;
       if (showBalance && !r.Linked_Transaction_ID) bal += r.Amount;
+      // Merge/Duplicate suggestions apply to unreviewed (imported) non-transfer rows;
+      // linked rows (flagged at import) are always offered Duplicate + Unmerge
+      const candidate = !r.Reviewed && r.Type !== 'Transfer';
+      const canMerge  = candidate && !!r.Has_Transfer_Match;
+      const canDup    = !!r.Linked_Transaction_ID || (candidate && !!r.Has_Dup_Match);
       const parts = [];
       if (!r.Reviewed)              parts.push('Accept');
-      if (r.Linked_Transaction_ID)  parts.push('Merge', 'Unmerge');
+      if (canMerge)                 parts.push('Merge');
+      if (canDup)                   parts.push('Duplicate');
+      if (r.Linked_Transaction_ID)  parts.push('Unmerge');
+      // Display-only payee label; Transfer rows get a "(Transfer to/from <account>)" suffix
+      let payeeLabel = r.Payee_Name || '';
+      if (r.Type === 'Transfer' && r.Transfer_Account_Name) {
+        const sfx = `Transfer ${r.Amount < 0 ? 'to' : 'from'} ${r.Transfer_Account_Name}`;
+        payeeLabel = payeeLabel ? `${payeeLabel} (${sfx})` : `(${sfx})`;
+      }
       return {
         ...r,
+        Payee_Label:  payeeLabel,
+        _canMerge:    canMerge,
+        _canDup:      canDup,
         Debit:        debit,
         Credit:       credit,
         Balance:      showBalance && !r.Linked_Transaction_ID ? bal : null,
@@ -351,7 +381,7 @@ const TransactionsTab = (() => {
   }
 
   /** Re-select a row by Transaction_ID after a setData refresh. */
-  function reselectRow(inst, trnId) {
+  function reselectRow(inst, trnId, noScroll = false) {
     if (!inst.table || !trnId) return;
     const target = inst.table.getRows('active').find(r => r.getData().Transaction_ID === trnId);
     if (!target) return;
@@ -360,7 +390,7 @@ const TransactionsTab = (() => {
     inst.selectedRow = target.getData();
     populateTrnForm(inst, inst.selectedRow);
     updateAcceptBtn(inst);
-    inst.table.scrollToRow(target, 'nearest', false).catch(() => {});
+    if (!noScroll) inst.table.scrollToRow(target, 'nearest', false).catch(() => {});
   }
 
   /**
@@ -378,7 +408,7 @@ const TransactionsTab = (() => {
     if (willReview && savedRow) {
       DB.run('UPDATE Transactions SET Reviewed = 1 WHERE Transaction_ID = ?',
         [savedRow.Transaction_ID]);
-      refreshInstance(inst, savedTrnId ? () => reselectRow(inst, savedTrnId) : null);
+      refreshInstance(inst, savedTrnId ? () => reselectRow(inst, savedTrnId, true) : null);
       updateAcceptBtn(inst);
     }
   }
@@ -464,7 +494,7 @@ const TransactionsTab = (() => {
       inst.isNewMode   = false;
       inst.selectedRow = null;
       instSetDirty(inst, false);
-      refreshInstance(inst, () => reselectRow(inst, trnId));
+      refreshInstance(inst, () => reselectRow(inst, trnId, true));
       App.onDataChanged(accountId);
       return;
     }
@@ -587,7 +617,7 @@ const TransactionsTab = (() => {
     inst.isNewMode   = false;
     inst.selectedRow = null;
     instSetDirty(inst, false);
-    refreshInstance(inst, savedTrnId ? () => reselectRow(inst, savedTrnId) : null);
+    refreshInstance(inst, savedTrnId ? () => reselectRow(inst, savedTrnId, true) : null);
     App.onDataChanged(accountId);
   }
 
@@ -651,11 +681,14 @@ const TransactionsTab = (() => {
     App.onDataChanged(destId);
   }
 
-  async function launchMerge(inst) {
-    if (!inst.selectedRow) {
+  /**
+   * Merge `row` into another same-amount transaction picked by the user.
+   * acceptAfter (Action-column Merge) also marks both transactions as Reviewed.
+   */
+  async function launchMerge(inst, row = inst.selectedRow, acceptAfter = false) {
+    if (!row) {
       await Dialogs.alert('Merge', 'Select a transaction first.'); return;
     }
-    const row = inst.selectedRow;
     const candidates = DB.query(
       `SELECT t.Transaction_ID, t.Date, t.Amount, p.Name AS Payee_Name
        FROM Transactions t LEFT JOIN Payees p ON t.Payee_ID = p.Payee_ID
@@ -685,10 +718,16 @@ const TransactionsTab = (() => {
       `UPDATE Transactions SET Linked_Transaction_ID = ?, Valid = 0 WHERE Transaction_ID = ?`,
       [linkedId, row.Transaction_ID]
     );
+    if (acceptAfter) {
+      DB.run('UPDATE Transactions SET Reviewed = 1 WHERE Transaction_ID IN (?, ?)',
+        [row.Transaction_ID, linkedId]);
+    }
     DB.recalcAccountBalance(row.Account_ID, row.Transaction_ID);
-    inst.selectedRow = null;
-    clearTrnForm(inst);
-    instSetDirty(inst, false);
+    if (!inst.selectedRow || inst.selectedRow.Transaction_ID === row.Transaction_ID) {
+      inst.selectedRow = null;
+      clearTrnForm(inst);
+      instSetDirty(inst, false);
+    }
     refreshInstance(inst);
     App.onDataChanged(row.Account_ID);
   }
@@ -700,8 +739,8 @@ const TransactionsTab = (() => {
     refreshInstance(inst);
   }
 
-  async function handleMerge(data, inst) {
-    const ok = await Dialogs.confirm('Merge',
+  async function handleDuplicate(data, inst) {
+    const ok = await Dialogs.confirm('Duplicate',
       'Mark this transaction as a duplicate?');
     if (!ok) return;
     DB.run('UPDATE Transactions SET Valid = 0 WHERE Transaction_ID = ?', [data.Transaction_ID]);
@@ -787,10 +826,8 @@ const TransactionsTab = (() => {
     const raw      = buildTableData(inst.accountId, inst.payeeId, inst.catId, inst.dateFrom, inst.dateTo);
     const enriched = enrichRows(raw, startBal, true);
     if (inst.table) {
-      const holder    = document.querySelector(`#trn-table-${inst.id} .tabulator-tableholder`);
-      const scrollTop = holder ? holder.scrollTop : 0;
-      inst.table.setData(enriched).then(() => {
-        if (holder && scrollTop > 0) holder.scrollTop = scrollTop;
+      // replaceData keeps the current scroll position; setData would reset it to 0
+      inst.table.replaceData(enriched).then(() => {
         if (afterSetData) afterSetData();
       });
     }
@@ -843,19 +880,20 @@ const TransactionsTab = (() => {
         { title: 'Date',   field: 'Date',       width: 100, sorter: 'date',
           sorterParams: { format: 'YYYY-MM-DD' }, headerFilter: 'input', headerSortTristate: true },
         ...acctCol,
-        { title: 'Payee',  field: 'Payee_Name', widthGrow: 2, headerFilter: 'input', headerSortTristate: true },
+        { title: 'Payee',  field: 'Payee_Label', widthGrow: 2, headerFilter: 'input', headerSortTristate: true },
         ...catCol,
         { title: 'Debit',  field: 'Debit',  width: 100, formatter: currencyFormatter, hozAlign: 'right', headerSortTristate: true },
         { title: 'Credit', field: 'Credit', width: 100, formatter: currencyFormatter, hozAlign: 'right', headerSortTristate: true },
         ...balCol,
-        { title: 'Action', field: '_actionLabel', width: 170, formatter: actionsFormatter,
+        { title: 'Action', field: '_actionLabel', width: 230, formatter: actionsFormatter,
           headerSortTristate: true,
           cellClick: (e, cell) => {
             const t = e.target;
             if (!t.classList.contains('act-btn')) return;
             const data = cell.getRow().getData();
             if (t.classList.contains('accept-btn'))  handleAccept(data, inst);
-            if (t.classList.contains('merge-btn'))   handleMerge(data, inst);
+            if (t.classList.contains('merge-btn'))   launchMerge(inst, data, true);
+            if (t.classList.contains('dup-btn'))     handleDuplicate(data, inst);
             if (t.classList.contains('unmerge-btn')) handleUnmerge(data, inst);
           }
         }
