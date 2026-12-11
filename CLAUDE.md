@@ -266,6 +266,8 @@ File example:
 
 Use <ACCTID> to search the Reference_ID column in the Account table. If a match is found, present it to the user to confirm or choose a different existing account. If no match is found, present the user with a choice to select an existing account or create a new one. If the user chooses to create a new account: use <ORG> as the account Name; infer Type as "Credit card" if <CCACCTFROM> is present, "Bank" if <BANKACCTFROM> is present, otherwise "Other"; set Starting_Balance and Balance to 0; use <CURDEF> for Currency. Note that <ACCTID> can be inside <CCACCTFROM> or <BANKACCTFROM>.
 
+After the account is selected and before any transactions are imported, the file is checked for <FITID> values used by more than one transaction. Repeated IDs are made unique automatically: the first transaction keeps its ID and later ones get a letter suffix in file order (`123`, `123b`, `123c`, …; a suffix that would collide with another ID in the file is passed over). Because the suffixes depend only on file order, re-importing the same file yields the same IDs, so "Ignore known transactions" still works. A warning dialog lists the affected transactions (date, payee, amount, new ID) and asks whether to continue; choosing No cancels the import. The same check applies to CSV imports when Reference ID is mapped.
+
 Field mapping:
 - Transaction_ID <- auto increment
 - Reference_ID <- <FITID>

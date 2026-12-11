@@ -258,6 +258,72 @@ const Import = (() => {
       'SELECT * FROM Accounts WHERE Reference_ID = ? AND Active = 1 LIMIT 1', [acctId]) || null;
   }
 
+  // ── Duplicate ID check ────────────────────────────────────────────────────
+
+  function escHtml(s) {
+    return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  }
+
+  /** 1 → 'b', 2 → 'c', … 25 → 'z', 26 → 'aa', 27 → 'ab', … */
+  function idSuffix(n) {
+    let out = '';
+    for (let k = n + 1; k > 0; k = Math.floor((k - 1) / 26)) {
+      out = String.fromCharCode(97 + (k - 1) % 26) + out;
+    }
+    return out;
+  }
+
+  /**
+   * Make Reference_IDs unique within one import file. The first transaction keeps its
+   * ID; later ones get a letter suffix in file order (123, 123b, 123c, …), so importing
+   * the same file again yields the same IDs. Suffixes that would collide with another
+   * ID in the file are passed over. Updates txRows in place.
+   * Rows that insertTransactions would reject (no date / bad amount) are disregarded.
+   * Returns array of {id, rows} for each ID that was repeated.
+   */
+  function makeIdsUnique(txRows) {
+    const groups = new Map();
+    for (const t of txRows) {
+      if (!t.Reference_ID || !t.Date || isNaN(t.Amount)) continue;
+      if (!groups.has(t.Reference_ID)) groups.set(t.Reference_ID, []);
+      groups.get(t.Reference_ID).push(t);
+    }
+
+    const used = new Set(groups.keys());
+    const repeated = [];
+    for (const [id, rows] of groups) {
+      if (rows.length < 2) continue;
+      let n = 1;
+      for (const t of rows.slice(1)) {
+        while (used.has(id + idSuffix(n))) n++;
+        t.Reference_ID = id + idSuffix(n);
+        used.add(t.Reference_ID);
+      }
+      repeated.push({ id, rows });
+    }
+    return repeated;
+  }
+
+  /**
+   * Fix repeated transaction IDs in the file, then warn and ask whether to continue.
+   * Resolves true if there were no repeats or the user chose to continue.
+   */
+  async function resolveDuplicateIds(txRows) {
+    const repeated = makeIdsUnique(txRows);
+    if (!repeated.length) return true;
+
+    const listHtml = repeated.map(g => `
+      <p><strong>ID ${escHtml(g.id)}</strong><br>${g.rows.map(t =>
+        `${escHtml(t.Date)} &nbsp; ${escHtml(t.PayeeName || '—')} &nbsp; ${t.Amount.toFixed(2)} &nbsp; → &nbsp; ${escHtml(t.Reference_ID)}`
+      ).join('<br>')}</p>`).join('');
+
+    return Dialogs.confirm('Warning: Duplicate Transaction IDs', `
+      <p>This file contains ${repeated.length} transaction ID(s) used by more than one transaction.
+         They will be given unique IDs as shown:</p>
+      ${listHtml}
+      <p>Continue with the import?</p>`);
+  }
+
   // ── Core insert logic ─────────────────────────────────────────────────────
 
   /**
@@ -270,10 +336,10 @@ const Import = (() => {
     for (const t of txRows) {
       if (!t.Date || isNaN(t.Amount)) continue;
 
-      // Skip if already recorded (same Reference_ID + Account_ID already valid in DB)
+      // Skip if already recorded (same Reference_ID + Account_ID); deleted (Valid=0) rows don't count
       if (ignoreKnown && t.Reference_ID) {
         const exists = DB.queryOne(
-          'SELECT 1 FROM Transactions WHERE Reference_ID = ? AND Account_ID = ? LIMIT 1',
+          'SELECT 1 FROM Transactions WHERE Reference_ID = ? AND Account_ID = ? AND Valid = 1 LIMIT 1',
           [t.Reference_ID, accountId]
         );
         if (exists) continue;
@@ -377,6 +443,7 @@ const Import = (() => {
       ignoreKnown = csvAcct.ignoreKnown;
 
       rawTransactions = csvToTransactionsWithMappings(rows, userMappings);
+      if (!await resolveDuplicateIds(rawTransactions)) return;
 
     } else if (name.endsWith('.ofx') || name.endsWith('.qfx')) {
       const parsed    = parseOFX(text);
@@ -385,6 +452,8 @@ const Import = (() => {
       const result    = await Dialogs.confirmAccount(matched, accounts, { showIgnoreKnown: true });
       if (result == null) return;
       ignoreKnown = result.ignoreKnown;
+      // Must run before account creation so that declining leaves the database untouched
+      if (!await resolveDuplicateIds(rawTransactions)) return;
       if (result.create) {
         const newName = parsed.org || parsed.acctId || 'Imported Account';
         DB.run(
